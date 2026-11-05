@@ -18,6 +18,19 @@ Atlas 300I Duo（Ascend 310P3）上的算子、融合实现，以及针对 [vLLM
 | `build/` | 与上游提交绑定的构建入口 |
 | `docs/` | 补丁来源说明、判据定义、历史结论迁移 |
 
+## 当前内容
+
+| 路径 | 是什么 |
+| --- | --- |
+| `patches/vllm-ascend/0001-gdn-17856-state-table.patch` | 310P GDN 二维状态表修复，对应上游 PR #18730（OPEN） |
+| `patches/vllm-ascend/0002..0004-*.patch` | Qwen3.8 TP2 线的 `chunk_fwd_o` 因果掩码、单请求预算、HCCL 缓冲实验开关（opensensor fork 基线） |
+| `patches/vllm-ascend/pr17640/0001-wy-kernel-fp32.patch` | PR17640 WY 精度修复：βK Gram 舍入残差、g 补偿求和、移除额外准入 |
+| `gates/wy/` | WY 的 CPU FP32 三角求解参考、补丁校验、独立扩展构建、设备侧 G0 |
+| `gates/gdn-state-table/` | GDN 状态表最小复现 + 全部状态槽回归 + 独立容器启动器 |
+| `gates/chunk-fwd-o/` | `chunk_fwd_o` 精确掩码探针、TP2 组件门禁、单 kernel 计时 |
+
+各项判据、命令和已知限制见对应目录的 README；补丁的上游状态和证据在 `patches/vllm-ascend/README.md`。
+
 ## 补丁队列格式
 
 `patches/<upstream>/<序>-<slug>.patch`，每个补丁在 `patches/<upstream>/README.md` 中一行说明：
@@ -28,6 +41,7 @@ Atlas 300I Duo（Ascend 310P3）上的算子、融合实现，以及针对 [vLLM
 
 规则：
 
+- 一条 series 只能有一个基线；基线不同的补丁放进子目录（如 `pr17640/`），不串进同一条 series。
 - 上游已合并的补丁从队列中删除，不是重复应用。
 - 通用问题优先等上游修复，不在本地长期打补丁。
 - 补丁只含最小改动；配套测试随补丁一起提交。
