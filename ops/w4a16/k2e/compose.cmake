@@ -1,0 +1,11 @@
+# Assemble a disposable measurement build without adding a target to the product.
+set(src "${CMAKE_CURRENT_LIST_DIR}/..")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/probe-src")
+foreach(name CMakeLists.txt tiling.h)
+    configure_file("${src}/${name}" "probe-src/${name}" COPYONLY)
+endforeach()
+foreach(name kernel host)
+    file(READ "${src}/${name}.cpp" base)
+    file(READ "${CMAKE_CURRENT_LIST_DIR}/${name}.inc" probe)
+    file(WRITE "probe-src/${name}.cpp" "${base}\n${probe}")
+endforeach()
