@@ -95,7 +95,7 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
                 Cast(scratch.Get<int32_t>(), h, RoundMode::CAST_RINT, m);
                 pipe_barrier(PIPE_V);
                 Gather(c.ReinterpretCast<uint16_t>(), pairs.Get<uint16_t>(), scratch.Get<uint32_t>(), 0, m);
-                pipe_barrier(PIPE_ALL);
+                pipe_barrier(PIPE_V);
             }
             Cast(h, c, RoundMode::CAST_NONE, k);
             pipe_barrier(PIPE_V);
@@ -122,10 +122,12 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
                 pipe_barrier(PIPE_ALL);
                 r.SetValue(i, sum.Get<float>().GetValue(0));
             }
-            pipe_barrier(PIPE_ALL);
+            if (stage != k2::Gemv) pipe_barrier(PIPE_ALL);
         }
         if constexpr (Profile) { if (prefix < 5) continue; }
         if (stage >= k2::Dot) {
+            // r[i] has a single scalar writer; only the tile cast reads it.
+            if (stage == k2::Gemv) pipe_barrier(PIPE_ALL);
             Cast(h, r, RoundMode::CAST_NONE, k2::Rows);
             pipe_barrier(PIPE_ALL);
             DataCopy(gy[tile*k2::Rows], h, k2::Rows);
