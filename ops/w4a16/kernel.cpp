@@ -30,6 +30,10 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
     TBuf<TPosition::VECCALC> bytes, codes, halves, activation, weights, scratch, sum, accum;
     TBuf<TPosition::VECCALC> pairs;
     pipe.InitBuffer(pairs, 512);
+    TBuf<TPosition::VECCALC> scale16, scale32;
+    const int groups = k/k2::Group;
+    pipe.InitBuffer(scale16, k2::Rows*groups*2);
+    pipe.InitBuffer(scale32, k2::Rows*groups*4);
     pipe.InitBuffer(bytes, k/2);
     pipe.InitBuffer(codes, k);
     pipe.InitBuffer(halves, k*2);
@@ -57,6 +61,14 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
         if (prefix == 6) { DataCopy(c.ReinterpretCast<uint8_t>(), gp, k); pipe_barrier(PIPE_ALL); }
     }
     for (int tile = GetBlockIdx(); tile < t.tiles; tile += GetBlockNum()) {
+        // A whole GEMV tile has a multiple of 16 scales, even at K=128.
+        if (stage == k2::Gemv) {
+            const int count = k2::Rows*groups;
+            DataCopy(scale16.Get<half>(), gs[tile*count], count);
+            pipe_barrier(PIPE_ALL);
+            Cast(scale32.Get<float>(), scale16.Get<half>(), RoundMode::CAST_NONE, count);
+            pipe_barrier(PIPE_ALL);
+        }
         for (int i = 0; i < rows; ++i) {
             const int row = tile*rows+i;
             DataCopy(b, gp[row*(k/2)], k/2);
@@ -80,7 +92,8 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
                 Cast(w, h, RoundMode::CAST_NONE, k);
                 pipe_barrier(PIPE_V);
                 for (int j = 0; j < k; j += k2::Group) {
-                    const float scale = static_cast<float>(gs.GetValue((row*k+j)/k2::Group));
+                    const float scale = stage == k2::Gemv ? scale32.Get<float>().GetValue(i*groups+j/k2::Group)
+                        : static_cast<float>(gs.GetValue((row*k+j)/k2::Group));
                     Muls(w[j], w[j], scale, k2::Group);
                 }
                 pipe_barrier(PIPE_V);
