@@ -1,0 +1,80 @@
+#include "kernel_operator.h"
+#include "tiling.h"
+using namespace AscendC;
+
+extern "C" __global__ __aicore__ void k2_w4(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
+    GM_ADDR y, int32_t k, int32_t tiles, int32_t stage) {
+    const k2::Tiling t{k, tiles, stage};
+    const int rows = stage == k2::Gemv ? k2::Rows : 1;
+    GlobalTensor<uint8_t> gp;
+    GlobalTensor<half> gx, gs, gy;
+    gp.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(packed));
+    gx.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(x));
+    gs.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(scales));
+    gy.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(y));
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> bytes, codes, halves, activation, weights, scratch, sum, accum;
+    pipe.InitBuffer(bytes, k/2);
+    pipe.InitBuffer(codes, k);
+    pipe.InitBuffer(halves, k*2);
+    pipe.InitBuffer(activation, k*4);
+    pipe.InitBuffer(weights, k*4);
+    pipe.InitBuffer(scratch, k*4);
+    pipe.InitBuffer(sum, 32);
+    pipe.InitBuffer(accum, k2::Rows*4);
+    auto b = bytes.Get<uint8_t>();
+    auto c = codes.Get<int8_t>();
+    auto h = halves.Get<half>();
+    auto a = activation.Get<float>();
+    auto w = weights.Get<float>();
+    auto r = accum.Get<float>();
+    if (stage >= k2::Dot) {
+        DataCopy(h, gx, k);
+        pipe_barrier(PIPE_ALL);
+        Cast(a, h, RoundMode::CAST_NONE, k);
+        Duplicate(r, 0.0f, k2::Rows);
+        pipe_barrier(PIPE_ALL);
+    }
+    for (int tile = GetBlockIdx(); tile < t.tiles; tile += GetBlockNum()) {
+        for (int i = 0; i < rows; ++i) {
+            const int row = tile*rows+i;
+            DataCopy(b, gp[row*(k/2)], k/2);
+            pipe_barrier(PIPE_ALL);
+            for (int j = 0; j < k/2; ++j) {
+                const int v = b.GetValue(j);
+                c.SetValue(2*j, ((v & 15) ^ 8) - 8);
+                c.SetValue(2*j+1, ((v >> 4) ^ 8) - 8);
+            }
+            pipe_barrier(PIPE_ALL);
+            Cast(h, c, RoundMode::CAST_NONE, k);
+            pipe_barrier(PIPE_V);
+            if (stage != k2::Unpack) {
+                Cast(w, h, RoundMode::CAST_NONE, k);
+                pipe_barrier(PIPE_V);
+                for (int j = 0; j < k; j += k2::Group) {
+                    const float scale = static_cast<float>(gs.GetValue((row*k+j)/k2::Group));
+                    Muls(w[j], w[j], scale, k2::Group);
+                }
+                pipe_barrier(PIPE_V);
+                if (stage == k2::Dequant) Cast(h, w, RoundMode::CAST_NONE, k);
+            }
+            if (stage < k2::Dot) {
+                pipe_barrier(PIPE_ALL);
+                DataCopy(gy, h, k);
+            } else {
+                Mul(w, w, a, k);
+                pipe_barrier(PIPE_V);
+                ReduceSum(sum.Get<float>(), w, scratch.Get<float>(), k);
+                pipe_barrier(PIPE_ALL);
+                r.SetValue(i, sum.Get<float>().GetValue(0));
+            }
+            pipe_barrier(PIPE_ALL);
+        }
+        if (stage >= k2::Dot) {
+            Cast(h, r, RoundMode::CAST_NONE, k2::Rows);
+            pipe_barrier(PIPE_ALL);
+            DataCopy(gy[tile*k2::Rows], h, k2::Rows);
+            pipe_barrier(PIPE_ALL);
+        }
+    }
+}

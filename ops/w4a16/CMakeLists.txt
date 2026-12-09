@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.20)
+project(w4a16 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(SOC_VERSION Ascend310P3)
+set(ASCEND_CANN_PACKAGE_PATH "$ENV{ASCEND_HOME_PATH}")
+include("${ASCEND_CANN_PACKAGE_PATH}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
+execute_process(COMMAND python3 -c
+    "import os,sysconfig,torch,torch_npu; print(os.path.dirname(torch.__file__),os.path.dirname(torch_npu.__file__),sysconfig.get_path('include'),int(torch.compiled_with_cxx11_abi()),sep=';')"
+    OUTPUT_VARIABLE deps OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+list(GET deps 0 torch)
+list(GET deps 1 npu)
+list(GET deps 2 pyinc)
+list(GET deps 3 abi)
+ascendc_library(k2_kernel STATIC kernel.cpp)
+add_library(w4a16 SHARED host.cpp)
+target_compile_definitions(w4a16 PRIVATE _GLIBCXX_USE_CXX11_ABI=${abi})
+target_include_directories(w4a16 PRIVATE ${torch}/include ${torch}/include/torch/csrc/api/include
+    ${npu}/include ${pyinc} ${ASCEND_CANN_PACKAGE_PATH}/include ${ASCEND_CANN_PACKAGE_PATH}/include/external)
+target_link_directories(w4a16 PRIVATE ${torch}/lib ${npu}/lib ${ASCEND_CANN_PACKAGE_PATH}/lib64)
+target_link_libraries(w4a16 PRIVATE k2_kernel torch_npu torch torch_cpu c10 ascendcl tiling_api platform register graph_base unified_dlog c_sec dl)
