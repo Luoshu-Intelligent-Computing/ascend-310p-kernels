@@ -34,7 +34,8 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
     const int groups = k/k2::Group;
     pipe.InitBuffer(scale16, k2::Rows*groups*2);
     pipe.InitBuffer(scale32, k2::Rows*groups*4);
-    pipe.InitBuffer(bytes, k/2);
+    const int tileBytes = rows*(k/2);
+    pipe.InitBuffer(bytes, stage == k2::Gemv ? 2*tileBytes : tileBytes);
     pipe.InitBuffer(codes, k);
     pipe.InitBuffer(halves, k*2);
     pipe.InitBuffer(activation, k*4);
@@ -60,7 +61,11 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
     if constexpr (Profile) {
         if (prefix == 6) { DataCopy(c.ReinterpretCast<uint8_t>(), gp, k); pipe_barrier(PIPE_ALL); }
     }
+    if (stage == k2::Gemv && GetBlockIdx() < t.tiles) {
+        DataCopy(b, gp[GetBlockIdx()*tileBytes], tileBytes);
+    }
     for (int tile = GetBlockIdx(); tile < t.tiles; tile += GetBlockNum()) {
+        const int bank = (tile/GetBlockNum()) & 1;
         // A whole GEMV tile has a multiple of 16 scales, even at K=128.
         if (stage == k2::Gemv) {
             const int count = k2::Rows*groups;
@@ -68,15 +73,22 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
             pipe_barrier(PIPE_ALL);
             Cast(scale32.Get<float>(), scale16.Get<half>(), RoundMode::CAST_NONE, count);
             pipe_barrier(PIPE_ALL);
+            // Both the current bank and scales are ready. MTE2 can now fill
+            // the other bank while Vector starts decoding this tile.
+            const int next = tile+GetBlockNum();
+            if (next < t.tiles) DataCopy(b[(1-bank)*tileBytes], gp[next*tileBytes], tileBytes);
         }
         for (int i = 0; i < rows; ++i) {
             const int row = tile*rows+i;
-            DataCopy(b, gp[row*(k/2)], k/2);
-            pipe_barrier(PIPE_ALL);
+            auto packedRow = b[stage == k2::Gemv ? bank*tileBytes+i*(k/2) : 0];
+            if (stage != k2::Gemv) {
+                DataCopy(packedRow, gp[row*(k/2)], k/2);
+                pipe_barrier(PIPE_ALL);
+            }
             if constexpr (Profile) { if (prefix == 1) continue; }
             if (!Profile || prefix != 6) {
                 const int m = k/2;
-                Cast(h, b, RoundMode::CAST_NONE, m);
+                Cast(h, packedRow, RoundMode::CAST_NONE, m);
                 pipe_barrier(PIPE_V);
                 Add(h, h, h, m);  // Gather offsets are bytes, not entries.
                 pipe_barrier(PIPE_V);
