@@ -6,21 +6,26 @@ from statistics import median
 import torch
 import torch_npu
 
-from test_layers import fixture, oracle, SHAPES
+from test_layers import BOUNDARY, fixture, oracle, SHAPES
 
 
 def rounding():
-    for seed in (31001, 31002):
-        for k, n in SHAPES:
-            x, p, s, _ = fixture(k, n, seed, 'random')
-            ref = oracle('gemv', x, p, s)
-            q = oracle('unpack', x, p, s).double().view(n, -1, 128)
+    for stage in ('dot', 'gemv'):
+        rows = 16 if stage == 'gemv' else 1
+        cases = [(2304 if c == 'bytes' else 128, rows, c) for c in BOUNDARY]
+        shapes = SHAPES if stage == 'gemv' else ((2304, 1), (3072, 1))
+        cases.extend((k,n,'random') for k,n in shapes)
+        for k, n, case, seed in ((k,n,c,s) for k,n,c in cases for s in (31001,31002)):
+            x, p, s, _ = fixture(k, n, seed, case)
+            ref = oracle(stage, x, p, s)
+            digits = torch.stack((p & 15, p >> 4), dim=-1).short()
+            q = ((digits ^ 8) - 8).double().view(n, -1, 128)
             post = ((q*x.double().view(1, -1, 128)).sum(-1)*s.double()).sum(-1).view(1,n)
             torch.testing.assert_close(post, ref, rtol=0, atol=1e-12)
-            y = torch.ops.k2_w4.gemv(*(v.to('npu:0') for v in (x,p,s))).cpu()
+            y = getattr(torch.ops.k2_w4, stage)(*(v.to('npu:0') for v in (x,p,s))).cpu()
             rounded = ref.half()
             mask = y != rounded
-            row = dict(k=k, n=n, seed=seed, unequal=int(mask.sum()), fp64_gap=float((post-ref).abs().max()))
+            row = dict(stage=stage, case=case, k=k, n=n, seed=seed, unequal=int(mask.sum()), fp64_gap=float((post-ref).abs().max()))
             if mask.any():
                 a, b = y[mask], rounded[mask]
                 assert torch.equal(torch.nextafter(b,a), a), 'not adjacent half values'

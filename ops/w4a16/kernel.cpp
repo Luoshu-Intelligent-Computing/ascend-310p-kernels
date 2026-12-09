@@ -4,26 +4,31 @@ using namespace AscendC;
 
 __aicore__ inline void init_pairs(LocalTensor<uint64_t> t) {
     for (int i=0; i<16; ++i) {
-        uint64_t hi = uint8_t((i^8)-8)*0x0100010001000100ULL;
-        t.SetValue(4*i, hi|0x0003000200010000ULL);
-        t.SetValue(4*i+1, hi|0x0007000600050004ULL);
-        t.SetValue(4*i+2, hi|0x00fb00fa00f900f8ULL);
-        t.SetValue(4*i+3, hi|0x00ff00fe00fd00fcULL);
+        // Exact binary16 encodings of the signed high nibble, replicated in both pairs.
+        uint64_t four = i<4 ? 0x420040003c000000ULL : i<8 ? 0x4700460045004400ULL :
+                        i<12 ? 0xc500c600c700c800ULL : 0xbc00c000c200c400ULL;
+        uint64_t hi = ((four >> (16*(i%4))) & 0xffff)*0x0001000000010000ULL;
+        t.SetValue(8*i,   hi|0x00003c0000000000ULL);
+        t.SetValue(8*i+1, hi|0x0000420000004000ULL);
+        t.SetValue(8*i+2, hi|0x0000450000004400ULL);
+        t.SetValue(8*i+3, hi|0x0000470000004600ULL);
+        t.SetValue(8*i+4, hi|0x0000c7000000c800ULL);
+        t.SetValue(8*i+5, hi|0x0000c5000000c600ULL);
+        t.SetValue(8*i+6, hi|0x0000c2000000c400ULL);
+        t.SetValue(8*i+7, hi|0x0000bc000000c000ULL);
     }
     pipe_barrier(PIPE_ALL);
 }
 
 __aicore__ inline void decode(LocalTensor<half> h, LocalTensor<uint8_t> b,
-    LocalTensor<int8_t> codes, LocalTensor<int32_t> idx, LocalTensor<uint16_t> pairs, int k) {
+    LocalTensor<int32_t> idx, LocalTensor<uint32_t> pairs, int k) {
     Cast(h, b, RoundMode::CAST_NONE, k/2);
     pipe_barrier(PIPE_V);
-    Add(h, h, h, k/2);
+    Muls(h, h, half(4), k/2);
     pipe_barrier(PIPE_V);
     Cast(idx, h, RoundMode::CAST_RINT, k/2);
     pipe_barrier(PIPE_V);
-    Gather(codes.ReinterpretCast<uint16_t>(), pairs, idx.ReinterpretCast<uint32_t>(), 0, k/2);
-    pipe_barrier(PIPE_V);
-    Cast(h, codes, RoundMode::CAST_NONE, k);
+    Gather(h.ReinterpretCast<uint32_t>(), pairs, idx.ReinterpretCast<uint32_t>(), 0, k/2);
     pipe_barrier(PIPE_V);
 }
 
@@ -46,10 +51,9 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales, GM_ADD
     gs.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(scales));
     gy.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(y));
     TPipe pipe;
-    TBuf<TPosition::VECCALC> pairs, banks, codes, halves, activation, tmp, s16, s32, sums, padded, offsets, result;
-    pipe.InitBuffer(pairs, 512);
+    TBuf<TPosition::VECCALC> pairs, banks, halves, activation, tmp, s16, s32, sums, padded, offsets, result;
+    pipe.InitBuffer(pairs, 1024);
     pipe.InitBuffer(banks, 2*bytes);
-    pipe.InitBuffer(codes, slab*k);
     pipe.InitBuffer(halves, 2*slab*k);
     pipe.InitBuffer(activation, 2*slab*k);
     pipe.InitBuffer(tmp, stage == k2::Dequant ? 4*k : 2*slab*k);
@@ -88,7 +92,7 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales, GM_ADD
         if (!resident && tile+step<tiles) DataCopy(b[(1-bank)*bytes], gp[(tile+step)*bytes], bytes);
         if (!ioOnly) {
             for (int i=0; i<rows; i+=slab) {
-                decode(h, b[bank*bytes+i*k/2], codes.Get<int8_t>(), tmp.Get<int32_t>(), pairs.Get<uint16_t>(), slab*k);
+                decode(h, b[bank*bytes+i*k/2], tmp.Get<int32_t>(), pairs.Get<uint32_t>(), slab*k);
                 if (stage < k2::Dot) {
                     if (stage == k2::Dequant) {
                         Cast(w, h, RoundMode::CAST_NONE, k);

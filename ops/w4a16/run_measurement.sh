@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # From the kernel checkout, with ascend-lab alongside. Keep the lock through --rm.
 set -euo pipefail
-id=K2c-$(date -u +%Y%m%dT%H%M%SZ)
+id=K2d-$(date -u +%Y%m%dT%H%M%SZ)
 lab=../ascend-lab/experiments/lowbit-gemv-310p
 log="$lab/k2-/runs/$id"
 mkdir -p "$log"
@@ -18,8 +18,8 @@ die_idle() {
     [[ $snapshot =~ ^[[:space:]]*No\ process\ in\ device\.[[:space:]]*$ ]]
 }
 die_idle
-mkdir -p /home/ychy/ascend-lab-runtime/k2c
-cd /home/ychy/ascend-lab-runtime/k2c
+mkdir -p /home/ychy/ascend-lab-runtime/k2d
+cd /home/ychy/ascend-lab-runtime/k2d
 mkdir "$id"; cd "$id"; tar xf -
 image=quay.io/ascend/vllm-ascend:v0.32.0rc1-310p
 digest=sha256:e0e9b3bee1b50fec0b2dec802fa458b1ce0cc428521a41007735d1b85b3732c4
@@ -37,8 +37,9 @@ podman run --pull=never --rm --name "$id" --network none --group-add keep-groups
     cmake --build build -j4
     sha256sum build/libw4a16.so
     for layer in unpack dequant dot gemv; do python3 -Bu gates/w4a16/check.py "$layer" build/libw4a16.so; done
+    python3 -Bu ops/w4a16/verify_k2c.py build/libw4a16.so rounding
     PYTHONPATH="/work:$PYTHONPATH" python3 -Bu ops/w4a16/measure.py build/libw4a16.so
-    for probe in rounding blocks; do python3 -Bu ops/w4a16/verify_k2c.py build/libw4a16.so "$probe"; done
+    python3 -Bu ops/w4a16/verify_k2c.py build/libw4a16.so blocks
     msprof --output=/work/pmu --ai-core=on --aic-metrics=PipeUtilization --aic-mode=sample-based \
         --aic-freq=100 --task-time=on --ascendcl=on python3 -Bu ops/w4a16/verify_k2c.py build/libw4a16.so concurrent
     python3 -Bu ops/w4a16/read_pmu.py /work/pmu' 2>&1 | tee device.log
