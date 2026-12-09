@@ -11,7 +11,7 @@ from zlib import crc32
 import numpy as np
 from scipy.optimize import nnls
 
-from routes import SHAPES, counts
+from routes import SHAPES, counts, routes
 
 
 KEY = 'shape k n g r a dist layout ws'.split()
@@ -45,6 +45,19 @@ def stats(pred, truth):
     return dict(n=len(rel), mape=rel.mean(), p50=np.median(rel), p95=np.percentile(rel, 95), worst=rel.max())
 
 
+def expected_keys():
+    for name, k, n, g in SHAPES:
+        for r, dist, layout, ids, ns in routes(g):
+            a = len(ids)
+            yield (name,k,n,g,r,a,dist,layout,'resident')
+            if (a,layout,dist) == (8,'prefix','uniform'):
+                yield (name,k,n,8,r,a,dist,layout,'trim')
+        if g > 1:
+            for r in (1024,4096):
+                for ws in ('hot','rotate'):
+                    yield (name,k,n,g,r,1,'uniform','prefix',ws)
+
+
 def main(folder):
     with gzip.open(folder/'samples.jsonl.gz', 'rt') as f:
         records = [json.loads(line) for line in f]
@@ -52,18 +65,20 @@ def main(folder):
     for d in records:
         key = tuple(d[key] for key in KEY)
         times = d['us']
-        assert len(times) >= 51 and min(times) > 0 and np.isfinite(times).all()
+        assert len(times) == (max(51,d['g']) if d['ws'] in ('hot','rotate') else 51)
+        assert min(times) > 0 and np.isfinite(times).all()
+        assert 0 <= d['errors'][0] <= 5e-4 and 0 <= d['errors'][1] <= 1e-3
         label = f"{d['mode']}_{d['clock']}"
         assert label not in series[key]
         series[key][label] = (len(times), np.median(times), sorted(times)[ceil(.95*len(times))-1])
     labels = ['eager_event', 'eager_wall', 'graph_event', 'graph_wall']
+    assert set(series) == set(expected_keys()), 'incomplete or unexpected experiment grid'
     rows = []
     with (folder/'summary.csv').open('w', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(KEY + ['split'] + [f'{l}_{q}' for l in labels for q in ('n','p50_us','p95_us')])
         for key, s in series.items():
-            if set(s) != set(labels):
-                print('Incomplete timing series (excluded):', key, list(s)); continue
+            assert set(s) == set(labels), (key, list(s))
             row = dict(zip(KEY, key)); row['t'] = s['graph_event'][1]
             rows.append(row)
             writer.writerow([*key, 'holdout' if held_out(row) else 'train', *[v for l in labels for v in s[l]]])

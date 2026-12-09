@@ -1,4 +1,4 @@
-"""Deterministic C0 workload. The singleton row family is outside fixed-R fits."""
+"""Deterministic C0 workload. R=A supplements the two fixed-R families."""
 from math import floor
 
 
