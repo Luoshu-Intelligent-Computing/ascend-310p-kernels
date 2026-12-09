@@ -1,4 +1,4 @@
-"""K2b stream-event prefix attribution; only prefix 5 produces GEMV results."""
+"""Production p50 and independent whole-kernel controls, never prefix attribution."""
 import json
 from statistics import median
 import sys
@@ -15,9 +15,12 @@ def measure(k, n):
     args = [v.to('npu:0') for v in (x, p, s)]
     ops = torch.ops.k2_w4
     native = lambda: ops.gemv(*args)
-    fns = [lambda i=i: ops.profile(*args, i) for i in range(7)] + [native]
+    resident = lambda: ops.profile(*args, 1)
+    transfers = lambda: ops.profile(*args, 2)
+    fns = [native, resident, transfers]
     out = native().cpu()
-    assert torch.equal(out.view(torch.uint8), fns[5]().cpu().view(torch.uint8))
+    assert torch.equal(out[:, :128].view(torch.uint8), resident().cpu()[:, :128].view(torch.uint8))
+    assert torch.count_nonzero(transfers().cpu()) == 0
     torch.testing.assert_close(out, oracle('gemv', x, p, s).half(), rtol=1e-3, atol=2e-4)
     start, stop = (torch.npu.Event(enable_timing=True) for _ in range(2))
     samples = [[] for _ in fns]
@@ -36,11 +39,24 @@ def measure(k, n):
             samples[i].append(start.elapsed_time(stop))
             del out
     wall = [timed(native, sync)[1] for _ in range(TIMED)]
+    # Separate non-interleaved cohorts, with no control launches in the queue.
+    check = []
+    for fn in fns:
+        series = []
+        for _ in range(TIMED):
+            start.record()
+            out = fn()
+            stop.record()
+            stop.synchronize()
+            series.append(start.elapsed_time(stop))
+            del out
+        check.append(series)
+    second_wall = [timed(native, sync)[1] for _ in range(TIMED)]
     med = list(map(median, samples))
-    parts = [med[i+1] - med[i] for i in range(5)]
-    print(json.dumps(dict(k=k, n=n, event=med[7], wall=median(wall),
-                          GB_s=p.numel()/med[7]/1e6, prefix=med[:7], parts=parts,
-                          pct=[100*v/med[7] for v in parts], samples=samples, wall_samples=wall)),
+    print(json.dumps(dict(k=k, n=n, event=med[0], wall=median(wall),
+                          GB_s=p.numel()/med[0]/1e6, native_resident_io_ms=med,
+                          check_ms=list(map(median, check)), check_wall=median(second_wall),
+                          samples=samples, check=check, wall_samples=wall, second_wall=second_wall)),
           flush=True)
 
 

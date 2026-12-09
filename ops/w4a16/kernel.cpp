@@ -2,146 +2,140 @@
 #include "tiling.h"
 using namespace AscendC;
 
-// Each 16-bit table entry holds two signed INT8 lanes in K order.
-__aicore__ inline void init_pairs(LocalTensor<uint64_t> table) {
-    for (int hi = 0; hi < 16; ++hi) {
-        uint64_t high = uint8_t((hi ^ 8) - 8) * 0x0100010001000100ULL;
-        table.SetValue(4*hi,   high | 0x0003000200010000ULL);
-        table.SetValue(4*hi+1, high | 0x0007000600050004ULL);
-        table.SetValue(4*hi+2, high | 0x00fb00fa00f900f8ULL);
-        table.SetValue(4*hi+3, high | 0x00ff00fe00fd00fcULL);
+__aicore__ inline void init_pairs(LocalTensor<uint64_t> t) {
+    for (int i=0; i<16; ++i) {
+        uint64_t hi = uint8_t((i^8)-8)*0x0100010001000100ULL;
+        t.SetValue(4*i, hi|0x0003000200010000ULL);
+        t.SetValue(4*i+1, hi|0x0007000600050004ULL);
+        t.SetValue(4*i+2, hi|0x00fb00fa00f900f8ULL);
+        t.SetValue(4*i+3, hi|0x00ff00fe00fd00fcULL);
     }
     pipe_barrier(PIPE_ALL);
 }
 
-template<bool Profile>
-__aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
-    GM_ADDR y, int32_t k, int32_t tiles, int32_t stage, int prefix) {
-    if constexpr (Profile) { if (prefix == 0) return; }
-    const k2::Tiling t{k, tiles, stage};
+__aicore__ inline void decode(LocalTensor<half> h, LocalTensor<uint8_t> b,
+    LocalTensor<int8_t> codes, LocalTensor<int32_t> idx, LocalTensor<uint16_t> pairs, int k) {
+    Cast(h, b, RoundMode::CAST_NONE, k/2);
+    pipe_barrier(PIPE_V);
+    Add(h, h, h, k/2);
+    pipe_barrier(PIPE_V);
+    Cast(idx, h, RoundMode::CAST_RINT, k/2);
+    pipe_barrier(PIPE_V);
+    Gather(codes.ReinterpretCast<uint16_t>(), pairs, idx.ReinterpretCast<uint32_t>(), 0, k/2);
+    pipe_barrier(PIPE_V);
+    Cast(h, codes, RoundMode::CAST_NONE, k);
+    pipe_barrier(PIPE_V);
+}
+
+template<bool Diagnostic>
+__aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales, GM_ADDR y,
+    int k, int tiles, int stage, int control) {
+    constexpr int slabRows = 8;
     const int rows = stage == k2::Gemv ? k2::Rows : 1;
+    const int slab = stage == k2::Gemv ? slabRows : 1;
+    const int groups = k/k2::Group, stride = (groups+7)/8*8;
+    const int bytes = rows*k/2, count = rows*groups;
+    const int first = GetBlockIdx(), step = GetBlockNum();
+    if (first >= tiles) return;
+    const bool resident = Diagnostic && control == 1, ioOnly = Diagnostic && control == 2;
     GlobalTensor<uint8_t> gp;
     GlobalTensor<half> gx, gs, gy;
-    gp.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(packed));
-    gx.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(x));
-    gs.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(scales));
-    gy.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(y));
+    gp.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(packed));
+    gx.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(x));
+    gs.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(scales));
+    gy.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(y));
     TPipe pipe;
-    TBuf<TPosition::VECCALC> bytes, codes, halves, activation, weights, scratch, sum, accum;
-    TBuf<TPosition::VECCALC> pairs;
+    TBuf<TPosition::VECCALC> pairs, banks, codes, halves, activation, tmp, s16, s32, sums, padded, offsets, result;
     pipe.InitBuffer(pairs, 512);
-    TBuf<TPosition::VECCALC> scale16, scale32;
-    const int groups = k/k2::Group;
-    pipe.InitBuffer(scale16, k2::Rows*groups*2);
-    pipe.InitBuffer(scale32, k2::Rows*groups*4);
-    const int tileBytes = rows*(k/2);
-    pipe.InitBuffer(bytes, stage == k2::Gemv ? 2*tileBytes : tileBytes);
-    pipe.InitBuffer(codes, k);
-    pipe.InitBuffer(halves, k*2);
-    pipe.InitBuffer(activation, k*4);
-    pipe.InitBuffer(weights, k*4);
-    pipe.InitBuffer(scratch, k*4);
-    pipe.InitBuffer(sum, 32);
-    pipe.InitBuffer(accum, k2::Rows*4);
-    auto b = bytes.Get<uint8_t>();
-    auto c = codes.Get<int8_t>();
-    auto h = halves.Get<half>();
-    auto a = activation.Get<float>();
-    auto w = weights.Get<float>();
-    auto r = accum.Get<float>();
+    pipe.InitBuffer(banks, 2*bytes);
+    pipe.InitBuffer(codes, slab*k);
+    pipe.InitBuffer(halves, 2*slab*k);
+    pipe.InitBuffer(activation, 2*slab*k);
+    pipe.InitBuffer(tmp, stage == k2::Dequant ? 4*k : 2*slab*k);
+    pipe.InitBuffer(s16, 2*rows*stride);
+    pipe.InitBuffer(s32, 4*rows*stride);
+    pipe.InitBuffer(sums, 4*(count+8));
+    pipe.InitBuffer(padded, 4*rows*stride);
+    pipe.InitBuffer(offsets, 4*rows*stride);
+    pipe.InitBuffer(result, 4*k2::Rows);
+    auto b=banks.Get<uint8_t>(); auto h=halves.Get<half>(); auto a=activation.Get<half>();
+    auto w=tmp.Get<float>(); auto g=sums.Get<float>(); auto s=s32.Get<float>(); auto r=result.Get<float>();
+    auto idx=offsets.Get<uint32_t>();
     init_pairs(pairs.Get<uint64_t>());
     if (stage >= k2::Dot) {
-        DataCopy(h, gx, k);
+        // Gather after scale restores 32-byte row alignment for the last reduction.
+        for (int i=0; i<rows; ++i) for (int j=0; j<stride; ++j)
+            idx.SetValue(i*stride+j, 4*(j<groups ? i*groups+j : count));
+        g.SetValue(count, 0.0f);
+        DataCopy(a, gx, k);
         pipe_barrier(PIPE_ALL);
-        Cast(a, h, RoundMode::CAST_NONE, k);
+        for (int i=1; i<slab; ++i) Adds(a[i*k], a, half(0), k);
         Duplicate(r, 0.0f, k2::Rows);
         pipe_barrier(PIPE_ALL);
     }
-    // Independent leave-decode-out control: reuse valid INT8 lanes in UB.
-    if constexpr (Profile) {
-        if (prefix == 6) { DataCopy(c.ReinterpretCast<uint8_t>(), gp, k); pipe_barrier(PIPE_ALL); }
-    }
-    if (stage == k2::Gemv && GetBlockIdx() < t.tiles) {
-        DataCopy(b, gp[GetBlockIdx()*tileBytes], tileBytes);
-    }
-    for (int tile = GetBlockIdx(); tile < t.tiles; tile += GetBlockNum()) {
-        const int bank = (tile/GetBlockNum()) & 1;
-        // A whole GEMV tile has a multiple of 16 scales, even at K=128.
-        if (stage == k2::Gemv) {
-            const int count = k2::Rows*groups;
-            DataCopy(scale16.Get<half>(), gs[tile*count], count);
+    DataCopy(b, gp[first*bytes], bytes);
+    for (int tile=first; tile<tiles; tile+=step) {
+        const int bank = resident ? 0 : (tile/step)&1;
+        if (stage == k2::Gemv && (!resident || tile == first)) {
+            DataCopy(s16.Get<half>(), gs[tile*count], count);
             pipe_barrier(PIPE_ALL);
-            Cast(scale32.Get<float>(), scale16.Get<half>(), RoundMode::CAST_NONE, count);
-            pipe_barrier(PIPE_ALL);
-            // Both the current bank and scales are ready. MTE2 can now fill
-            // the other bank while Vector starts decoding this tile.
-            const int next = tile+GetBlockNum();
-            if (next < t.tiles) DataCopy(b[(1-bank)*tileBytes], gp[next*tileBytes], tileBytes);
+            Cast(s, s16.Get<half>(), RoundMode::CAST_NONE, count);
+        } else if (stage == k2::Dot) {
+            for (int j=0; j<groups; ++j) s.SetValue(j, static_cast<float>(gs.GetValue(j)));
         }
-        for (int i = 0; i < rows; ++i) {
-            const int row = tile*rows+i;
-            auto packedRow = b[stage == k2::Gemv ? bank*tileBytes+i*(k/2) : 0];
-            if (stage != k2::Gemv) {
-                DataCopy(packedRow, gp[row*(k/2)], k/2);
-                pipe_barrier(PIPE_ALL);
-            }
-            if constexpr (Profile) { if (prefix == 1) continue; }
-            if (!Profile || prefix != 6) {
-                const int m = k/2;
-                Cast(h, packedRow, RoundMode::CAST_NONE, m);
-                pipe_barrier(PIPE_V);
-                Add(h, h, h, m);  // Gather offsets are bytes, not entries.
-                pipe_barrier(PIPE_V);
-                Cast(scratch.Get<int32_t>(), h, RoundMode::CAST_RINT, m);
-                pipe_barrier(PIPE_V);
-                Gather(c.ReinterpretCast<uint16_t>(), pairs.Get<uint16_t>(), scratch.Get<uint32_t>(), 0, m);
-                pipe_barrier(PIPE_V);
-            }
-            Cast(h, c, RoundMode::CAST_NONE, k);
-            pipe_barrier(PIPE_V);
-            if constexpr (Profile) { if (prefix == 2) continue; }
-            if (stage != k2::Unpack) {
-                Cast(w, h, RoundMode::CAST_NONE, k);
-                pipe_barrier(PIPE_V);
-                for (int j = 0; j < k; j += k2::Group) {
-                    const float scale = stage == k2::Gemv ? scale32.Get<float>().GetValue(i*groups+j/k2::Group)
-                        : static_cast<float>(gs.GetValue((row*k+j)/k2::Group));
-                    Muls(w[j], w[j], scale, k2::Group);
+        pipe_barrier(PIPE_ALL);
+        if (!resident && tile+step<tiles) DataCopy(b[(1-bank)*bytes], gp[(tile+step)*bytes], bytes);
+        if (!ioOnly) {
+            for (int i=0; i<rows; i+=slab) {
+                decode(h, b[bank*bytes+i*k/2], codes.Get<int8_t>(), tmp.Get<int32_t>(), pairs.Get<uint16_t>(), slab*k);
+                if (stage < k2::Dot) {
+                    if (stage == k2::Dequant) {
+                        Cast(w, h, RoundMode::CAST_NONE, k);
+                        pipe_barrier(PIPE_V);
+                        for (int j=0; j<groups; ++j)
+                            Muls(w[j*k2::Group], w[j*k2::Group], static_cast<float>(gs.GetValue(j)), k2::Group);
+                        pipe_barrier(PIPE_V);
+                        Cast(h, w, RoundMode::CAST_NONE, k);
+                    }
+                    pipe_barrier(PIPE_ALL);
+                    DataCopy(gy, h, k);
+                    pipe_barrier(PIPE_ALL);
+                    return;
                 }
+                // Fold both 64-lane halves of every group into the same FP32 lanes.
+                const int repeats = slab*groups;
+                Duplicate(w, 0.0f, repeats*64);
                 pipe_barrier(PIPE_V);
-                if (stage == k2::Dequant) Cast(h, w, RoundMode::CAST_NONE, k);
-            }
-            if constexpr (Profile) { if (prefix == 3) continue; }
-            if (stage < k2::Dot) {
-                pipe_barrier(PIPE_ALL);
-                DataCopy(gy, h, k);
-            } else {
-                Mul(w, w, a, k);
+                const BinaryRepeatParams rep{1,1,1,8,8,8};
+                MulAddDst(w, h, a, 64, repeats, rep);
                 pipe_barrier(PIPE_V);
-                ReduceSum(sum.Get<float>(), w, scratch.Get<float>(), k);
-                pipe_barrier(PIPE_ALL);
-                r.SetValue(i, sum.Get<float>().GetValue(0));
+                MulAddDst(w, h[64], a[64], 64, repeats, rep);
+                pipe_barrier(PIPE_V);
+                WholeReduceSum(g[i*groups], w, 64, repeats, 1, 1, 8);
+                pipe_barrier(PIPE_V);
             }
-            if (stage != k2::Gemv) pipe_barrier(PIPE_ALL);
+            Mul(g, g, s, count);
+            pipe_barrier(PIPE_V);
+            Gather(padded.Get<float>(), g, idx, 0, rows*stride);
+            pipe_barrier(PIPE_V);
+            WholeReduceSum(r, padded.Get<float>(), groups, rows, 1, 1, stride/8);
+            pipe_barrier(PIPE_V);
         }
-        if constexpr (Profile) { if (prefix < 5) continue; }
-        if (stage >= k2::Dot) {
-            // r[i] has a single scalar writer; only the tile cast reads it.
-            if (stage == k2::Gemv) pipe_barrier(PIPE_ALL);
+        if (!resident || tile+step >= tiles) {
             Cast(h, r, RoundMode::CAST_NONE, k2::Rows);
             pipe_barrier(PIPE_ALL);
-            DataCopy(gy[tile*k2::Rows], h, k2::Rows);
+            DataCopy(gy[(resident ? first : tile)*k2::Rows], h, k2::Rows);
             pipe_barrier(PIPE_ALL);
         }
     }
 }
 
-extern "C" __global__ __aicore__ void k2_w4(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
-    GM_ADDR y, int32_t k, int32_t tiles, int32_t stage) {
-    compute<false>(x, packed, scales, y, k, tiles, stage, 5);
+extern "C" __global__ __aicore__ void k2_w4(GM_ADDR x, GM_ADDR p, GM_ADDR s, GM_ADDR y,
+    int32_t k, int32_t tiles, int32_t stage) {
+    compute<false>(x,p,s,y,k,tiles,stage,0);
 }
 
-extern "C" __global__ __aicore__ void k2_profile(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
-    GM_ADDR y, int32_t k, int32_t tiles, int32_t prefix) {
-    compute<true>(x, packed, scales, y, k, tiles, k2::Gemv, prefix);
+extern "C" __global__ __aicore__ void k2_profile(GM_ADDR x, GM_ADDR p, GM_ADDR s, GM_ADDR y,
+    int32_t k, int32_t tiles, int32_t control) {
+    compute<true>(x,p,s,y,k,tiles,k2::Gemv,control);
 }
