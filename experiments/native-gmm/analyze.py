@@ -58,7 +58,7 @@ def expected_keys():
                     yield (name,k,n,g,r,1,'uniform','prefix',ws)
 
 
-def main(folder):
+def summarize(folder, expected, split):
     with gzip.open(folder/'samples.jsonl.gz', 'rt') as f:
         records = [json.loads(line) for line in f]
     series = defaultdict(dict)
@@ -72,7 +72,7 @@ def main(folder):
         assert label not in series[key]
         series[key][label] = (len(times), np.median(times), sorted(times)[ceil(.95*len(times))-1])
     labels = ['eager_event', 'eager_wall', 'graph_event', 'graph_wall']
-    assert set(series) == set(expected_keys()), 'incomplete or unexpected experiment grid'
+    assert set(series) == set(expected), 'incomplete or unexpected experiment grid'
     rows = []
     with (folder/'summary.csv').open('w', newline='') as f:
         writer = csv.writer(f)
@@ -81,8 +81,12 @@ def main(folder):
             assert set(s) == set(labels), (key, list(s))
             row = dict(zip(KEY, key)); row['t'] = s['graph_event'][1]
             rows.append(row)
-            writer.writerow([*key, 'holdout' if held_out(row) else 'train', *[v for l in labels for v in s[l]]])
+            writer.writerow([*key, split(row), *[v for l in labels for v in s[l]]])
+    return rows
 
+
+def main(folder):
+    rows = summarize(folder, expected_keys(), lambda row: 'holdout' if held_out(row) else 'train')
     x = np.asarray([features(row) for row in rows]); y = np.array([row['t'] for row in rows])
     test = np.array([held_out(row) for row in rows]); train = ~test
     columns = sum(TERMS.values(), [])
@@ -108,4 +112,17 @@ def main(folder):
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]))
+    if len(sys.argv) == 2:
+        main(Path(sys.argv[1]))
+    else:
+        folder, model_file = map(Path, sys.argv[1:])
+        keys = [(s,k,n,g,1,1,'ones','prefix',ws) for s,k,n,g in SHAPES if g > 1 for ws in ('hot','rotate')]
+        rows = summarize(folder, keys, lambda _: 'external')
+        coeff = json.loads(model_file.read_text())['coefficients']
+        beta = [coeff[c] for c in sum(TERMS.values(), [])]
+        predicted = np.array([np.dot(features(row), beta) for row in rows])
+        actual = np.array([row['t'] for row in rows])
+        result = dict(relative_error_pct=stats(predicted, actual), predictions_us=predicted.tolist(),
+                      actual_us=actual.tolist(), keys=[[row[k] for k in KEY] for row in rows])
+        (folder/'external.json').write_text(json.dumps(result, indent=2, allow_nan=False)+'\n')
+        print(result['relative_error_pct'])

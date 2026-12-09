@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 src=experiments/native-gmm
+case ${1:-scan} in
+    scan) entry=measure.py;;
+    singleton-workset) entry=single_row.py;;
+    *) exit 2;;
+esac
 id=C0-$(date -u +%Y%m%dT%H%M%SZ)
 remote=$(cat <<'REMOTE'
 set -euo pipefail
@@ -39,10 +44,10 @@ podman run "${opts[@]}" "$image" -c "python3 -m py_compile $src/*.py" 2>&1 | tee
         --device /dev/davinci1 --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro -v /usr/local/dcmi:/usr/local/dcmi:ro \
         -v /etc/ascend_install.info:/etc/ascend_install.info:ro -e ASCEND_RT_VISIBLE_DEVICES=0 -e TASK_QUEUE_ENABLE=0 \
-        "$image" -c "source /usr/local/Ascend/cann-9.2.1/set_env.sh && python3 -Bu $src/measure.py" 2>&1 | tee device.log || status=$?
+        "$image" -c "source /usr/local/Ascend/cann-9.2.1/set_env.sh && python3 -Bu $src/$entry" 2>&1 | tee device.log || status=$?
     if grep -Fq '507033' device.log build.log; then echo 'INVALID: 507033'; exit 1; fi
     exit "$status"
 ) 9>/tmp/claude-k-die1.lock
 REMOTE
 )
-tar -cf - "$src/routes.py" "$src/measure.py" "$src/run.sh" | ssh -o BatchMode=yes ychy-a2 "id=$id; $remote"
+tar -cf - "$src/routes.py" "$src/measure.py" "$src/single_row.py" "$src/run.sh" | ssh -o BatchMode=yes ychy-a2 "id=$id; entry=$entry; $remote"
