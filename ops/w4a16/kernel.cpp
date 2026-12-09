@@ -37,6 +37,7 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales, GM_ADD
     const int bytes = rows*k/2, count = rows*groups;
     const int first = GetBlockIdx(), step = GetBlockNum();
     if (first >= tiles) return;
+    if constexpr (Diagnostic) { if (control >= 8 && first != control-8) return; }
     const bool resident = Diagnostic && control == 1, ioOnly = Diagnostic && control == 2;
     GlobalTensor<uint8_t> gp;
     GlobalTensor<half> gx, gs, gy;

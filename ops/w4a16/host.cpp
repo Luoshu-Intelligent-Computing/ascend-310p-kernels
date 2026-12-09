@@ -46,7 +46,8 @@ at::Tensor run(const at::Tensor &x, const at::Tensor &p, const at::Tensor &s) {
 }
 
 at::Tensor profile(const at::Tensor &x, const at::Tensor &p, const at::Tensor &s, int64_t prefix) {
-    TORCH_CHECK(prefix == 1 || prefix == 2, "expected resident-compute or transfer-only control");
+    TORCH_CHECK(prefix == 1 || prefix == 2 || (prefix >= 8 && prefix < 16),
+                "expected resident-compute, transfer-only or a block timing bucket");
     return launch<k2::Gemv, true>(x, p, s, prefix);
 }
 }

@@ -37,7 +37,11 @@ podman run --pull=never --rm --name "$id" --network none --group-add keep-groups
     cmake --build build -j4
     sha256sum build/libw4a16.so
     for layer in unpack dequant dot gemv; do python3 -Bu gates/w4a16/check.py "$layer" build/libw4a16.so; done
-    PYTHONPATH="/work:$PYTHONPATH" python3 -Bu ops/w4a16/measure.py build/libw4a16.so' 2>&1 | tee device.log
+    PYTHONPATH="/work:$PYTHONPATH" python3 -Bu ops/w4a16/measure.py build/libw4a16.so
+    for probe in rounding blocks; do python3 -Bu ops/w4a16/verify_k2c.py build/libw4a16.so "$probe"; done
+    msprof --output=/work/pmu --ai-core=on --aic-metrics=PipeUtilization --aic-mode=sample-based \
+        --aic-freq=100 --task-time=on --ascendcl=on python3 -Bu ops/w4a16/verify_k2c.py build/libw4a16.so concurrent
+    python3 -Bu ops/w4a16/read_pmu.py /work/pmu' 2>&1 | tee device.log
 REMOTE
 )
 tar --exclude=__pycache__ -cf - ops/w4a16 gates/w4a16 -C "$lab/k1-baseline" k1_baseline.py |
