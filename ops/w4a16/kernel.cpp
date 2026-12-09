@@ -2,8 +2,10 @@
 #include "tiling.h"
 using namespace AscendC;
 
-extern "C" __global__ __aicore__ void k2_w4(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
-    GM_ADDR y, int32_t k, int32_t tiles, int32_t stage) {
+template<bool Profile>
+__aicore__ inline void compute(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
+    GM_ADDR y, int32_t k, int32_t tiles, int32_t stage, int prefix) {
+    if constexpr (Profile) { if (prefix == 0) return; }
     const k2::Tiling t{k, tiles, stage};
     const int rows = stage == k2::Gemv ? k2::Rows : 1;
     GlobalTensor<uint8_t> gp;
@@ -35,19 +37,27 @@ extern "C" __global__ __aicore__ void k2_w4(GM_ADDR x, GM_ADDR packed, GM_ADDR s
         Duplicate(r, 0.0f, k2::Rows);
         pipe_barrier(PIPE_ALL);
     }
+    // Independent leave-decode-out control: reuse valid INT8 lanes in UB.
+    if constexpr (Profile) {
+        if (prefix == 6) { DataCopy(c.ReinterpretCast<uint8_t>(), gp, k); pipe_barrier(PIPE_ALL); }
+    }
     for (int tile = GetBlockIdx(); tile < t.tiles; tile += GetBlockNum()) {
         for (int i = 0; i < rows; ++i) {
             const int row = tile*rows+i;
             DataCopy(b, gp[row*(k/2)], k/2);
             pipe_barrier(PIPE_ALL);
-            for (int j = 0; j < k/2; ++j) {
-                const int v = b.GetValue(j);
-                c.SetValue(2*j, ((v & 15) ^ 8) - 8);
-                c.SetValue(2*j+1, ((v >> 4) ^ 8) - 8);
+            if constexpr (Profile) { if (prefix == 1) continue; }
+            if (!Profile || prefix != 6) {
+                for (int j = 0; j < k/2; ++j) {
+                    const int v = b.GetValue(j);
+                    c.SetValue(2*j, ((v & 15) ^ 8) - 8);
+                    c.SetValue(2*j+1, ((v >> 4) ^ 8) - 8);
+                }
+                pipe_barrier(PIPE_ALL);
             }
-            pipe_barrier(PIPE_ALL);
             Cast(h, c, RoundMode::CAST_NONE, k);
             pipe_barrier(PIPE_V);
+            if constexpr (Profile) { if (prefix == 2) continue; }
             if (stage != k2::Unpack) {
                 Cast(w, h, RoundMode::CAST_NONE, k);
                 pipe_barrier(PIPE_V);
@@ -58,6 +68,7 @@ extern "C" __global__ __aicore__ void k2_w4(GM_ADDR x, GM_ADDR packed, GM_ADDR s
                 pipe_barrier(PIPE_V);
                 if (stage == k2::Dequant) Cast(h, w, RoundMode::CAST_NONE, k);
             }
+            if constexpr (Profile) { if (prefix == 3) continue; }
             if (stage < k2::Dot) {
                 pipe_barrier(PIPE_ALL);
                 DataCopy(gy, h, k);
@@ -70,6 +81,7 @@ extern "C" __global__ __aicore__ void k2_w4(GM_ADDR x, GM_ADDR packed, GM_ADDR s
             }
             pipe_barrier(PIPE_ALL);
         }
+        if constexpr (Profile) { if (prefix < 5) continue; }
         if (stage >= k2::Dot) {
             Cast(h, r, RoundMode::CAST_NONE, k2::Rows);
             pipe_barrier(PIPE_ALL);
@@ -77,4 +89,14 @@ extern "C" __global__ __aicore__ void k2_w4(GM_ADDR x, GM_ADDR packed, GM_ADDR s
             pipe_barrier(PIPE_ALL);
         }
     }
+}
+
+extern "C" __global__ __aicore__ void k2_w4(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
+    GM_ADDR y, int32_t k, int32_t tiles, int32_t stage) {
+    compute<false>(x, packed, scales, y, k, tiles, stage, 5);
+}
+
+extern "C" __global__ __aicore__ void k2_profile(GM_ADDR x, GM_ADDR packed, GM_ADDR scales,
+    GM_ADDR y, int32_t k, int32_t tiles, int32_t prefix) {
+    compute<true>(x, packed, scales, y, k, tiles, k2::Gemv, prefix);
 }
